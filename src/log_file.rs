@@ -39,13 +39,12 @@ where
         } else {
             Some(Instant::now())
         };
-        Ok(Self {
-            data: Arc::new(LogFileData {
-                writer: Mutex::new(writer),
-                sync: Condvar::new(),
-                created_at,
-            }),
-        })
+        let data = Arc::new(LogFileData {
+            writer: Mutex::new(writer),
+            sync: Condvar::new(),
+            created_at,
+        });
+        Ok(Self { data })
     }
 
     pub fn created_at(&self) -> Option<Instant> {
@@ -80,7 +79,10 @@ where
                 // data for us.
                 break;
             } else if data.is_syncing {
-                // Another thread is currently synchronizing this file.
+                // Another thread is currently synchronizing this file, so this
+                // caller's data will be made durable by the same fsync. This is
+                // the group-commit path: several committing entries share one
+                // fdatasync instead of each paying for their own.
                 self.data.sync.wait(&mut data);
             } else {
                 // Become the sync thread for this file.
@@ -161,7 +163,6 @@ where
         last_entry_id: Option<EntryId>,
         config: &Configuration<F::Manager>,
     ) -> io::Result<Self> {
-        println!("New {}", path.display());
         let mut file = config.file_manager.open(
             &path,
             OpenOptions::new().create(true).write(true).read(true),
@@ -238,10 +239,15 @@ where
     }
 
     pub fn revert_to(&mut self, length: u64) -> io::Result<()> {
-        // Reverting doesn't need to change the bits on disk, as long as we
-        // gracefully fail when an invalid byte is encountered at the start of
-        // an entry.
-        self.file.seek(SeekFrom::Start(length))?;
+        // Reverting must remove the bytes beyond `length` from the underlying
+        // storage. Rolled-back entry data can already have been flushed out of
+        // the write buffer, and simply seeking back would leave those bytes on
+        // disk where recovery would misinterpret them as entries on the next
+        // open. Physically truncating the file guarantees the rolled-back data
+        // can never be read back.
+        self.file.truncate(length)?;
+        // The durable high-water mark can never lie beyond the new, shorter
+        // length. Resetting it keeps future synchronization decisions honest.
         if self.synchronized_through > length {
             self.synchronized_through = length;
         }
@@ -249,7 +255,32 @@ where
             Self::write_header(&mut self.file, &self.version_info)?;
             self.last_entry_id = None;
         }
+        // Push the truncation (and any rewritten header) out of the buffer so
+        // the next synchronization makes it durable.
+        self.file.flush()?;
 
+        Ok(())
+    }
+
+    /// Resets a fully checkpointed segment for reuse while preserving its
+    /// preallocated storage.
+    ///
+    /// Unlike [`revert_to`](Self::revert_to), this does not physically shrink
+    /// the file: the segment has already been durably checkpointed, so keeping
+    /// the preallocated region in place avoids paying to zero-fill a full
+    /// segment again on every rotation. The logical content is reset to just
+    /// the fresh header, which is the only data the next reader needs.
+    pub fn recycle(&mut self) -> io::Result<()> {
+        let header_length = u64::try_from(5 + self.version_info.len()).to_io()?;
+        // Move to the start and overwrite the old contents with a fresh header.
+        self.file.seek(SeekFrom::Start(0))?;
+        Self::write_header(&mut self.file, &self.version_info)?;
+        self.file.flush()?;
+        // Any bytes beyond the header are stale checkpoint data. They are
+        // unreachable because recovery stops at the end of the last valid entry
+        // (the header alone), but keep the tracked positions consistent.
+        self.synchronized_through = header_length;
+        self.last_entry_id = None;
         Ok(())
     }
 
@@ -315,7 +346,24 @@ where
     {
         let mut file = manager.open(path, OpenOptions::new().read(true))?;
         file.rewind()?;
+        let file_length = file.len()?;
         let mut file = BufReader::new(file);
+        // An empty segment contains no recoverable data. This is a valid state
+        // for a freshly created or recycled (truncated) segment file whose
+        // header has not yet been synchronized to disk.
+        if file_length == 0 {
+            return Ok(Self {
+                file_id,
+                file,
+                header: RecoveredSegment {
+                    version_info: Vec::new(),
+                },
+                current_entry_id: None,
+                first_entry_id: None,
+                last_entry_id: None,
+                valid_until: 0,
+            });
+        }
         let mut buffer = Vec::with_capacity(256 + 5);
         buffer.resize(5, 0);
         file.read_exact(&mut buffer)?;

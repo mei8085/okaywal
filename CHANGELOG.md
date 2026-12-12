@@ -5,6 +5,37 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- Rolling back an entry no longer leaves its already-flushed bytes on disk.
+  Previously `revert_to` only moved the write position back, so data that had
+  left the write buffer remained in the segment file. On the next open,
+  recovery could interpret those stale bytes as log entries, which could
+  surface aborted data, silently truncate the scan before entries committed
+  after the rollback, and adopt a phantom entry id as the high-water mark so
+  that later allocations reused an already-confirmed id. Rollbacks now
+  physically truncate the segment, guaranteeing the discarded bytes can never
+  be read back.
+- Recovery now derives the allocated-entry-id high-water mark from the highest
+  segment file label rather than assuming the ids below each label are
+  contiguous. This keeps entry ids unique after a rollback even when the
+  rolled-back id survives only in a segment's label.
+- Reopening an empty segment (a freshly created or recycled file whose header
+  has not yet been synchronized) no longer fails with an unexpected end-of-file
+  error.
+- Removed a stray debug `println!` emitted whenever a segment writer was
+  created.
+
+### Changed
+
+- Checkpoint segment recycling no longer truncates and re-zero-fills the file.
+  A checkpointed segment is reset to a fresh header while keeping its
+  preallocated storage, preserving the single-writer commit throughput on the
+  rotation path. Entry rollbacks still truncate physically, as they require it
+  for correctness.
+
 ## v0.3.1
 
 ### Fixed

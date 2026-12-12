@@ -50,6 +50,29 @@ where
         self.position
     }
 
+    /// Shrinks the underlying file to `length` bytes and positions the writer
+    /// at `length`. Any buffered data beyond `length` is discarded.
+    pub fn truncate(&mut self, length: u64) -> io::Result<()> {
+        if length >= self.position {
+            // The truncation point lies within the buffered region, so no
+            // operation on the underlying file is needed.
+            let buffered_length = usize::try_from(length.saturating_sub(self.position)).to_io()?;
+            self.buffer.truncate(buffered_length);
+            self.buffer_write_position = buffered_length;
+        } else {
+            // The data being removed has already been written to the
+            // underlying file. Discard the buffer and physically truncate the
+            // file so the stale bytes cannot be read back later.
+            self.buffer.clear();
+            self.buffer_write_position = 0;
+            self.file.set_len(length)?;
+            self.file.seek(SeekFrom::Start(length))?;
+            self.position = length;
+        }
+        self.length = length;
+        Ok(())
+    }
+
     pub fn inner(&self) -> &F {
         &self.file
     }

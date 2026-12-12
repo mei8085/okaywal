@@ -128,9 +128,16 @@ where
         let mut files = Files::default();
         let mut files_to_checkpoint = Vec::new();
         for (entry_id, path, has_checkpointed) in discovered_files {
-            // We can safely assume that the entry id prior to the one that
-            // labels the file have been used.
-            files.last_entry_id = EntryId(entry_id - 1);
+            // The id labeling a segment is the id of its first entry, which was
+            // allocated when the segment was activated. A segment whose first
+            // entry was rolled back still carries that id in its label, so the
+            // highest label across all segments is a reliable lower bound for
+            // the high-water mark of allocated entry ids, even when none of the
+            // labeled entry's data survived. Track it independently of the ids
+            // actually recovered from entry contents below.
+            if entry_id > files.last_entry_id.0 {
+                files.last_entry_id = EntryId(entry_id);
+            }
             if has_checkpointed {
                 let file = LogFile::write(entry_id, path, 0, None, &config)?;
                 files.all.insert(entry_id, file.clone());
@@ -375,9 +382,11 @@ where
             drop(readers);
 
             // Now that there are no readers, we can safely prepare the file for
-            // reuse.
+            // reuse. This resets its logical contents while keeping the
+            // preallocated disk space, so recycling stays cheap on the hot
+            // rotation path.
             let mut writer = file_to_checkpoint.lock();
-            writer.revert_to(0)?;
+            writer.recycle()?;
             drop(writer);
 
             let sync_target = Instant::now();
