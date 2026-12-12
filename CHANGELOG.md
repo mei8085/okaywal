@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- Recovery no longer depends on how much of an entry the `LogManager`
+  consumes. Previously, a manager that read only part of a chunked entry
+  during [`recover()`] could cause the trailing partially-written entry to be
+  misreported as corrupt, aborting recovery for all entries in the segment.
+  Entry completeness is now determined solely by the log format (presence of
+  the end-of-entry marker), so fully-written entries are recovered in order
+  regardless of the manager's reads, and partially-written trailing entries
+  are abandoned as documented.
+- Genuine corruption (a checksum mismatch within a completely-written entry)
+  is still reported as an error and is not treated as an abandoned entry.
+- Recovering a segment whose header or version information was truncated now
+  yields an empty segment instead of a hard error.
+- Reopening a recovered segment no longer leaves stale bytes after the
+  validated region that could be mistaken for a new entry.
+
 ## v0.3.1
 
 ### Fixed

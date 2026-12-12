@@ -140,13 +140,39 @@ where
                 match manager.should_recover_segment(&reader.header)? {
                     Recovery::Recover => {
                         while let Some(mut entry) = reader.read_entry()? {
+                            // The manager is free to consume as much or as
+                            // little of the entry as it needs; the entry's
+                            // completeness is determined by the log format
+                            // itself, not by the manager's reads.
                             manager.recover(&mut entry)?;
-                            while let Some(chunk) = match entry.read_chunk()? {
-                                ReadChunkResult::Chunk(chunk) => Some(chunk),
-                                ReadChunkResult::EndOfEntry | ReadChunkResult::AbortedEntry => None,
-                            } {
-                                chunk.skip_remaining_bytes()?;
+
+                            // Advance to the end of this entry, detecting
+                            // whether it was completely written.
+                            let mut complete = false;
+                            loop {
+                                match entry.read_chunk()? {
+                                    ReadChunkResult::Chunk(chunk) => {
+                                        // Discard errors: reading past the
+                                        // file's end means the entry was
+                                        // abandoned, which the following
+                                        // read_chunk call will report.
+                                        drop(chunk.skip_remaining_bytes());
+                                    }
+                                    ReadChunkResult::EndOfEntry => {
+                                        complete = true;
+                                        break;
+                                    }
+                                    ReadChunkResult::AbortedEntry => break,
+                                }
                             }
+
+                            if !complete {
+                                // A partially-written trailing entry. Entries
+                                // before it remain recovered; anything after it
+                                // is unrecoverable.
+                                break;
+                            }
+
                             files.last_entry_id = entry.id();
                         }
 

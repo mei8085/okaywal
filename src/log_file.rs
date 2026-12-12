@@ -148,8 +148,6 @@ where
     manager: F::Manager,
 }
 
-static ZEROES: [u8; 8196] = [0; 8196];
-
 impl<F> LogFileWriter<F>
 where
     F: file_manager::File,
@@ -173,19 +171,25 @@ where
         let padded_length = ((validated_length + preallocate_bytes - 1) / preallocate_bytes).max(1)
             * preallocate_bytes;
         let length = file.seek(SeekFrom::End(0))?;
-        let bytes_to_fill = padded_length.checked_sub(length);
-        if let Some(bytes_to_fill) = bytes_to_fill {
-            if bytes_to_fill > 0 {
-                let mut bytes_to_fill = usize::try_from(bytes_to_fill).to_io()?;
-                // Pre-allocate this disk space by writing zeroes.
-                file.set_len(padded_length)?;
-                file.seek(SeekFrom::Start(validated_length))?;
-                while bytes_to_fill > 0 {
-                    let bytes_to_write = bytes_to_fill.min(ZEROES.len());
-                    file.write_all(&ZEROES[..bytes_to_write])?;
-                    bytes_to_fill -= bytes_to_write;
-                }
-            }
+
+        // Ensure the preallocated space exists. Extending a file with `set_len`
+        // fills the new region with zeroes implicitly.
+        if length < padded_length {
+            file.set_len(padded_length)?;
+        }
+
+        // Anything after the last validated byte is not part of the log: it is
+        // either an entry that was only partially written when the file was
+        // interrupted, or stale data left over from a previous use of this
+        // segment. Neither may be mistaken for a recoverable entry. Ensure the
+        // first byte after the validated region is not a record tag so that
+        // recovery stops there.
+        if validated_length > 0 {
+            // The file has at least been extended to its original length, so
+            // a byte at `validated_length` always exists (extending the file
+            // by one byte if it ended exactly at the validated length).
+            file.seek(SeekFrom::Start(validated_length))?;
+            file.write_all(&[0])?;
         }
 
         // Position the writer to write after the last validated byte.
@@ -301,8 +305,20 @@ where
     pub(crate) header: RecoveredSegment,
     pub(crate) current_entry_id: Option<EntryId>,
     pub(crate) first_entry_id: Option<EntryId>,
+    /// The id of the last entry that was read completely (terminated by an end
+    /// of entry marker).
     pub(crate) last_entry_id: Option<EntryId>,
+    /// The position after the last byte of the last completely-written entry.
+    /// Any data after this position belongs to either storage preallocation or
+    /// an entry that was only partially written before the file's end.
     pub(crate) valid_until: u64,
+    /// Whether the entry currently being read ended with an end of entry
+    /// marker. This tracks the entry's completeness independently of how much
+    /// of its contents the [`LogManager`](crate::LogManager) consumed.
+    current_entry_complete: bool,
+    /// Set once the reader has reached the end of the recoverable portion of
+    /// the segment.
+    finished: bool,
 }
 
 impl<F> SegmentReader<F>
@@ -318,7 +334,15 @@ where
         let mut file = BufReader::new(file);
         let mut buffer = Vec::with_capacity(256 + 5);
         buffer.resize(5, 0);
-        file.read_exact(&mut buffer)?;
+        match file.read_exact(&mut buffer) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::UnexpectedEof => {
+                // The file was truncated before its header was fully written.
+                // Nothing in this segment is recoverable.
+                return Ok(Self::empty(file_id, file));
+            }
+            Err(err) => return Err(err),
+        }
 
         if &buffer[0..3] != b"okw" {
             return Err(io::Error::new(
@@ -336,7 +360,15 @@ where
 
         let version_info_length = buffer[4];
         buffer.resize(usize::from(version_info_length), 0);
-        file.read_exact(&mut buffer)?;
+        match file.read_exact(&mut buffer) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::UnexpectedEof => {
+                // The version information was only partially written, so this
+                // segment was never completely created.
+                return Ok(Self::empty(file_id, file));
+            }
+            Err(err) => return Err(err),
+        }
 
         let header = RecoveredSegment {
             version_info: buffer,
@@ -350,15 +382,42 @@ where
             first_entry_id: None,
             last_entry_id: None,
             valid_until: u64::from(version_info_length) + 5,
+            current_entry_complete: false,
+            finished: false,
         })
     }
 
+    fn empty(file_id: u64, file: BufReader<F>) -> Self {
+        Self {
+            file_id,
+            file,
+            header: RecoveredSegment {
+                version_info: Vec::new(),
+            },
+            current_entry_id: None,
+            first_entry_id: None,
+            last_entry_id: None,
+            // A validated length of 0 causes the caller to rewrite this
+            // segment's header and discard any partial data.
+            valid_until: 0,
+            current_entry_complete: false,
+            finished: true,
+        }
+    }
+
     fn read_next_entry(&mut self) -> io::Result<bool> {
-        self.valid_until = self.file.stream_position()?;
+        if self.finished {
+            return Ok(false);
+        }
+
         let mut header_bytes = [0; 9];
         match self.file.read_exact(&mut header_bytes) {
             Ok(()) => {}
-            Err(err) if err.kind() == ErrorKind::UnexpectedEof => return Ok(false),
+            Err(err) if err.kind() == ErrorKind::UnexpectedEof => {
+                // The file ended before a complete entry header could be read.
+                self.finished = true;
+                return Ok(false);
+            }
             Err(err) => return Err(err),
         }
 
@@ -366,31 +425,63 @@ where
             let read_id = EntryId(u64::from_le_bytes(header_bytes[1..].try_into().unwrap()));
             if read_id.0 >= self.file_id {
                 self.current_entry_id = Some(read_id);
+                self.current_entry_complete = false;
                 if self.first_entry_id.is_none() {
                     self.first_entry_id = self.current_entry_id;
                 }
-                self.last_entry_id = self.current_entry_id;
 
                 return Ok(true);
             }
         }
 
+        // Whatever follows the last entry is not another entry, so the
+        // recoverable portion of this segment ends here.
+        self.finished = true;
         self.current_entry_id = None;
         Ok(false)
     }
 
     /// Reads an entry from the log. If no more entries are found, None is
     /// returned.
+    ///
+    /// An entry that was being written when the log was interrupted is
+    /// reported as abandoned: reading stops at the first indication that the
+    /// entry isn't fully written, and the entry is not returned to the caller.
+    /// Entries that were completely written before the abandoned one are
+    /// returned normally.
     pub fn read_entry(&mut self) -> io::Result<Option<Entry<'_, F>>> {
-        if let Some(id) = self.current_entry_id.take() {
-            // Skip the remainder of the current entry.
-            let mut entry = Entry { id, reader: self };
-            while let Some(chunk) = match entry.read_chunk()? {
-                ReadChunkResult::Chunk(chunk) => Some(chunk),
-                _ => None,
-            } {
-                // skip chunk
-                chunk.skip_remaining_bytes()?;
+        if let Some(id) = self.current_entry_id {
+            // Skip the remainder of the current entry, whether or not the
+            // caller read it to its end. Its completeness is determined by
+            // whether an end of entry marker was encountered, regardless of
+            // how much of its contents were consumed by the caller.
+            let mut complete = self.current_entry_complete;
+            {
+                let mut entry = Entry { id, reader: self };
+                loop {
+                    match entry.read_chunk()? {
+                        ReadChunkResult::Chunk(chunk) => {
+                            // Skip the chunk's contents. Discard any error: the
+                            // next read_chunk call will determine whether the
+                            // entry was aborted.
+                            drop(chunk.skip_remaining_bytes());
+                        }
+                        ReadChunkResult::EndOfEntry => {
+                            complete = true;
+                            break;
+                        }
+                        ReadChunkResult::AbortedEntry => break,
+                    }
+                }
+            }
+            self.current_entry_id = None;
+            self.current_entry_complete = false;
+
+            if !complete {
+                // This entry was never fully written, so neither it nor
+                // anything after it can be recovered.
+                self.finished = true;
+                return Ok(None);
             }
         }
 
@@ -455,15 +546,36 @@ where
     /// being written. This allows for very large log entries to be written
     /// without requiring memory for the entire entry.
     pub fn read_chunk<'chunk>(&'chunk mut self) -> io::Result<ReadChunkResult<'chunk, 'entry, F>> {
-        if self.reader.file.buffer().is_empty() {
-            self.reader.file.fill_buf()?;
+        if self.reader.current_entry_complete {
+            // The end of this entry was already observed, either by this
+            // caller or by an earlier call. Don't advance past it.
+            return Ok(ReadChunkResult::EndOfEntry);
         }
 
-        match self.reader.file.buffer().first().copied() {
-            Some(CHUNK) => {
+        // Determine the record tag. The stored length is the preallocated
+        // length of the segment (or the file's length if it has grown beyond
+        // the preallocation), so trailing zeroes indicate that the file's
+        // payload ended, which by definition means the entry was abandoned.
+        let tag = match self.reader.file.fill_buf()?.first().copied() {
+            Some(tag) => tag,
+            None => return Ok(ReadChunkResult::AbortedEntry),
+        };
+        if tag == 0 {
+            return Ok(ReadChunkResult::AbortedEntry);
+        }
+
+        match tag {
+            CHUNK => {
                 let mut header_bytes = [0; 5];
                 let offset = self.reader.file.stream_position()?;
-                self.reader.file.read_exact(&mut header_bytes)?;
+                match self.reader.file.read_exact(&mut header_bytes) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == ErrorKind::UnexpectedEof => {
+                        // The file ended in the middle of a chunk header.
+                        return Ok(ReadChunkResult::AbortedEntry);
+                    }
+                    Err(err) => return Err(err),
+                }
                 Ok(ReadChunkResult::Chunk(EntryChunk {
                     position: LogPosition {
                         file_id: self.reader.file_id,
@@ -472,34 +584,78 @@ where
                     entry: self,
                     calculated_crc: 0,
                     stored_crc32: None,
+                    finished: false,
                     bytes_remaining: u32::from_le_bytes(
                         header_bytes[1..5].try_into().expect("u32 is 4 bytes"),
                     ),
                 }))
             }
-            Some(END_OF_ENTRY) => {
+            END_OF_ENTRY => {
                 self.reader.file.consume(1);
+                // Reaching the end of entry marker is the sole determinant of
+                // completeness: the entry is fully written no matter how many
+                // of its chunks were consumed by the caller.
+                self.reader.current_entry_complete = true;
+                self.reader.last_entry_id = Some(self.id);
+                self.reader.valid_until = self.reader.file.stream_position()?;
                 Ok(ReadChunkResult::EndOfEntry)
             }
             _ => Ok(ReadChunkResult::AbortedEntry),
         }
     }
 
-    /// Reads all chunks for this entry. If the entry was completely written,
-    /// the list of chunks of data is returned. If the entry wasn't completely
-    /// written, `None` will be returned.
+    /// Reads all chunks for this entry.
+    ///
+    /// If the entry was completely written, the list of chunks of data is
+    /// returned. If the entry wasn't completely written, `None` is returned.
+    /// If the entry was completely written but a chunk's contents fail
+    /// validation, an [`ErrorKind::InvalidData`] error is returned.
     pub fn read_all_chunks(&mut self) -> io::Result<Option<Vec<Vec<u8>>>> {
         let mut chunks = Vec::new();
+        let mut crc_failed = false;
         loop {
             let mut chunk = match self.read_chunk()? {
                 ReadChunkResult::Chunk(chunk) => chunk,
                 ReadChunkResult::EndOfEntry => break,
-                ReadChunkResult::AbortedEntry => return Ok(None),
+                ReadChunkResult::AbortedEntry => {
+                    // The entry was not completely written. Any checksum
+                    // mismatches observed so far are a consequence of reading
+                    // data past the end of what was written, not corruption.
+                    return Ok(None);
+                }
             };
-            chunks.push(chunk.read_all()?);
-            if !chunk.check_crc()? {
-                return Err(io::Error::new(ErrorKind::InvalidData, "crc check failed"));
+            match chunk.read_all() {
+                Ok(data) => chunks.push(data),
+                Err(err) if err.kind() == ErrorKind::UnexpectedEof => {
+                    // The file ended before all of this chunk's bytes were
+                    // written.
+                    return Ok(None);
+                }
+                Err(err) => return Err(err),
             }
+            if chunk.bytes_remaining > 0 {
+                // The chunk ended early, so the entry is incomplete.
+                return Ok(None);
+            }
+            match chunk.check_crc() {
+                Ok(true) => {}
+                Ok(false) => {
+                    // The entry may still turn out to be incomplete, in which
+                    // case this mismatch is expected. Keep reading to find out.
+                    crc_failed = true;
+                }
+                Err(err) if err.kind() == ErrorKind::UnexpectedEof => {
+                    // The file ended before the stored crc was written.
+                    return Ok(None);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        if crc_failed {
+            // A completely-written entry contained a chunk whose checksum
+            // didn't match: this is genuine corruption.
+            return Err(io::Error::new(ErrorKind::InvalidData, "crc check failed"));
         }
         Ok(Some(chunks))
     }
@@ -548,6 +704,10 @@ where
     bytes_remaining: u32,
     calculated_crc: u32,
     stored_crc32: Option<u32>,
+    /// Whether the reader has already been advanced past this chunk's stored
+    /// crc (either by reading it or by skipping it). When false, dropping this
+    /// type advances past the remaining bytes and the crc.
+    finished: bool,
 }
 
 impl<'chunk, 'entry, F> EntryChunk<'chunk, 'entry, F>
@@ -575,9 +735,18 @@ where
                 let mut stored_crc32 = [0; 4];
                 // Bypass our internal read, otherwise our CRC would include the
                 // CRC read itself.
-                self.entry.reader.file.read_exact(&mut stored_crc32)?;
+                match self.entry.reader.file.read_exact(&mut stored_crc32) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == ErrorKind::UnexpectedEof => {
+                        // The file ended before the stored crc was written.
+                        self.finished = true;
+                        return Err(err);
+                    }
+                    Err(err) => return Err(err),
+                }
                 self.stored_crc32 = Some(u32::from_le_bytes(stored_crc32));
             }
+            self.finished = true;
 
             Ok(self.stored_crc32.expect("already initialized") == self.calculated_crc)
         } else {
@@ -594,7 +763,6 @@ where
         self.read_to_end(&mut data)?;
         Ok(data)
     }
-
     /// Advances past the end of this chunk without reading the remaining bytes.
     pub fn skip_remaining_bytes(mut self) -> io::Result<()> {
         self.skip_remaining_bytes_internal()
@@ -602,13 +770,16 @@ where
 
     /// Advances past the end of this chunk without reading the remaining bytes.
     fn skip_remaining_bytes_internal(&mut self) -> io::Result<()> {
-        if self.bytes_remaining > 0 || self.stored_crc32.is_none() {
-            // Skip past the remaining bytes plus the crc.
+        if !self.finished {
+            // Skip past the remaining bytes plus the crc. Use a relative seek
+            // so buffered data is accounted for correctly. The crc is skipped
+            // exactly once, whether it was already read or not.
             self.entry
                 .reader
                 .file
-                .seek(SeekFrom::Current(i64::from(self.bytes_remaining + 4)))?;
+                .seek_relative(i64::from(self.bytes_remaining) + 4)?;
             self.bytes_remaining = 0;
+            self.finished = true;
         }
         Ok(())
     }
@@ -624,6 +795,14 @@ where
 
         if bytes_to_read > 0 {
             let bytes_read = self.entry.reader.file.read(&mut buf[..bytes_to_read])?;
+            if bytes_read == 0 {
+                // The file ended before all of this chunk's bytes were
+                // written, which indicates an incomplete entry.
+                return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "chunk data ended unexpectedly",
+                ));
+            }
             self.bytes_remaining -= u32::try_from(bytes_read).to_io()?;
             self.calculated_crc = crc32c::crc32c_append(self.calculated_crc, &buf[..bytes_read]);
             Ok(bytes_read)
