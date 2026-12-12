@@ -44,6 +44,8 @@ where
                 writer: Mutex::new(writer),
                 sync: Condvar::new(),
                 created_at,
+                readers: Mutex::new(SegmentReaders::default()),
+                readers_sync: Condvar::new(),
             }),
         })
     }
@@ -60,6 +62,74 @@ where
         let mut writer = self.data.writer.lock();
         writer.id = new_id;
         writer.rename(new_name)
+    }
+
+    /// Acquires a read lease on this segment generation.
+    ///
+    /// A lease must be released exactly once with
+    /// [`LogFile::release_reader`]. Returns `false` if the segment has already
+    /// been closed to new readers by the checkpoint thread; in that case no
+    /// lease is granted and the caller must report the position as
+    /// unavailable instead of reading the file.
+    pub(crate) fn acquire_reader(&self) -> bool {
+        let mut readers = self.data.readers.lock();
+        if readers.closed {
+            return false;
+        }
+        readers.active += 1;
+        true
+    }
+
+    /// Releases a read lease previously acquired with
+    /// [`LogFile::acquire_reader`], waking the checkpoint thread if it is
+    /// waiting for all readers of this segment to exit.
+    pub(crate) fn release_reader(&self) {
+        let mut readers = self.data.readers.lock();
+        readers.active = readers
+            .active
+            .checked_sub(1)
+            .expect("segment reader count underflow");
+        drop(readers);
+        self.data.readers_sync.notify_all();
+    }
+
+    /// Closes this segment to new readers and blocks until every outstanding
+    /// read lease has been released.
+    ///
+    /// This is the synchronization point between position reads and segment
+    /// reclamation. It must be called without holding the segment's writer
+    /// lock: a reader that is still opening its [`ChunkReader`](crate::ChunkReader)
+    /// may need that lock to flush/synchronize its position, and waiting for
+    /// its lease while holding the writer lock would deadlock.
+    ///
+    /// When this returns, no reader is using the segment's bytes, so it is
+    /// safe to rename, truncate, and recycle the underlying file.
+    pub(crate) fn close_and_wait_for_readers(&self) {
+        let mut readers = self.data.readers.lock();
+        readers.closed = true;
+        while readers.active > 0 {
+            self.data.readers_sync.wait(&mut readers);
+        }
+    }
+
+    /// Resets reader tracking when a checkpointed segment is reused for a new
+    /// generation (a new segment id and file name).
+    ///
+    /// The checkpoint thread has already drained every lease before the
+    /// segment was moved to the inactive queue, so the active count is zero.
+    pub(crate) fn reset_readers_for_new_generation(&self) {
+        let mut readers = self.data.readers.lock();
+        debug_assert_eq!(readers.active, 0);
+        *readers = SegmentReaders::default();
+    }
+
+    /// Number of currently live read leases on this segment generation.
+    ///
+    /// Used by concurrency tests to verify that reader references are always
+    /// released and never accumulate.
+    #[cfg(test)]
+    pub(crate) fn reader_count_for_test(&self) -> usize {
+        self.data.readers.lock().active
     }
 
     pub fn synchronize(&self, target_synced_bytes: u64) -> io::Result<()> {
@@ -131,6 +201,23 @@ where
     writer: Mutex<LogFileWriter<F>>,
     created_at: Option<Instant>,
     sync: Condvar,
+    /// Read-lease state for the current generation of this segment.
+    readers: Mutex<SegmentReaders>,
+    /// Notified whenever a reader releases its lease.
+    readers_sync: Condvar,
+}
+
+/// Tracks outstanding position reads of one segment generation.
+#[derive(Debug, Default)]
+struct SegmentReaders {
+    /// Number of live read leases. This includes [`ChunkReader`]s returned to
+    /// callers as well as `read_at` calls that have acquired a lease but have
+    /// not yet finished opening their reader.
+    active: usize,
+    /// Set once the checkpoint thread begins reclaiming this segment. While
+    /// `true`, new leases are refused so a position read can never race with
+    /// the segment being renamed, reverted, or reused.
+    closed: bool,
 }
 
 #[derive(Debug)]
@@ -161,7 +248,6 @@ where
         last_entry_id: Option<EntryId>,
         config: &Configuration<F::Manager>,
     ) -> io::Result<Self> {
-        println!("New {}", path.display());
         let mut file = config.file_manager.open(
             &path,
             OpenOptions::new().create(true).write(true).read(true),

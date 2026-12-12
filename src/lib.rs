@@ -32,7 +32,7 @@ pub use crate::{
     log_file::{Entry, EntryChunk, ReadChunkResult, RecoveredSegment, SegmentReader},
     manager::{LogManager, LogVoid, Recovery},
 };
-use crate::{log_file::LogFile, to_io_result::ToIoResult};
+use crate::{entry::CHUNK, log_file::LogFile, to_io_result::ToIoResult};
 pub use file_manager;
 
 mod buffered;
@@ -78,8 +78,6 @@ where
     config: Configuration<M>,
     checkpoint_sender: flume::Sender<CheckpointCommand<M::File>>,
     checkpoint_thread: Mutex<Option<JoinHandle<io::Result<()>>>>,
-    readers: Mutex<HashMap<u64, usize>>,
-    readers_sync: Condvar,
 }
 
 impl WriteAheadLog<StdFileManager> {
@@ -186,8 +184,6 @@ where
                 config,
                 checkpoint_sender,
                 checkpoint_thread: Mutex::new(None),
-                readers: Mutex::default(),
-                readers_sync: Condvar::new(),
             }),
         };
 
@@ -336,52 +332,73 @@ where
                 break;
             };
 
-            let mut writer = file_to_checkpoint.lock();
-            let file_id = writer.id();
-            while !writer.is_synchronized() {
-                let synchronize_target = writer.position();
-                writer = file_to_checkpoint.synchronize_locked(writer, synchronize_target)?;
+            // Phase 1: durably synchronize the segment and invoke the
+            // checkpoint hook. The writer guard is fully released before the
+            // reader drain below (and before `checkpoint_to`, which may itself
+            // read from the WAL via `wal`).
+            {
+                let mut writer = file_to_checkpoint.lock();
+                let file_id = writer.id();
+                while !writer.is_synchronized() {
+                    let synchronize_target = writer.position();
+                    writer = file_to_checkpoint.synchronize_locked(writer, synchronize_target)?;
+                }
+                if let Some(entry_id) = writer.last_entry_id() {
+                    let mut reader =
+                        SegmentReader::new(writer.path(), file_id, &wal.data.config.file_manager)?;
+                    drop(writer);
+                    let mut manager = wal.data.manager.lock();
+                    manager.checkpoint_to(entry_id, &mut reader, &wal)?;
+                }
             }
-            if let Some(entry_id) = writer.last_entry_id() {
-                let mut reader =
-                    SegmentReader::new(writer.path(), file_id, &wal.data.config.file_manager)?;
+
+            // Phase 2: close the segment to new position reads and wait for
+            // every lease already granted to be released. This is the
+            // synchronization point between `read_at` and segment
+            // reclamation: after it returns no reader can be observing the
+            // segment's bytes. The segment writer lock is not held while
+            // waiting -- a reader that acquired its lease but is still opening
+            // its `ChunkReader` may need that lock to synchronize its
+            // position, and holding it here would deadlock.
+            file_to_checkpoint.close_and_wait_for_readers();
+
+            // Phase 3: rename the file to denote that it's been checkpointed.
+            // All readers have exited by this point.
+            //
+            // The rename is serialized with segment activation (which runs on
+            // writer threads under the same `files` lock and may create a new
+            // segment file via `FileManager::open(create)` or rename a
+            // recycled one). Some file-manager backends (notably the in-memory
+            // one) take internal namespace locks in opposite orders between
+            // `open(create)` and `rename`; allowing those operations to run
+            // concurrently can deadlock. Holding the files lock across the
+            // rename makes all segment namespace mutations mutually exclusive.
+            {
+                let _files_guard = wal.data.files.lock();
+                let mut writer = file_to_checkpoint.lock();
+                let new_name = format!(
+                    "{}-cp",
+                    writer
+                        .path()
+                        .file_name()
+                        .expect("missing name")
+                        .to_str()
+                        .expect("should be ascii")
+                );
+                writer.rename(&new_name)?;
                 drop(writer);
-                let mut manager = wal.data.manager.lock();
-                manager.checkpoint_to(entry_id, &mut reader, &wal)?;
-                writer = file_to_checkpoint.lock();
             }
 
-            // Rename the file to denote that it's been checkpointed.
-            let new_name = format!(
-                "{}-cp",
-                writer
-                    .path()
-                    .file_name()
-                    .expect("missing name")
-                    .to_str()
-                    .expect("should be ascii")
-            );
-            writer.rename(&new_name)?;
-            drop(writer);
-
-            // Now, read attempts will fail, but any current readers are still
-            // able to read the data. Before we truncate the file, we need to
-            // wait for all existing readers to close.
-            let mut readers = wal.data.readers.lock();
-            while readers.get(&file_id).copied().unwrap_or(0) > 0 {
-                wal.data.readers_sync.wait(&mut readers);
-            }
-            readers.remove(&file_id);
-            drop(readers);
-
-            // Now that there are no readers, we can safely prepare the file for
-            // reuse.
+            // Phase 4: reset the file so it can be reused for a new generation.
             let mut writer = file_to_checkpoint.lock();
             writer.revert_to(0)?;
             drop(writer);
 
             let sync_target = Instant::now();
 
+            // Persist the rename/reuse metadata and return the segment to the
+            // inactive pool. Its reader gate is reset when it is activated for
+            // a new id in `Files::activate_new_file`.
             let files = wal.data.files.lock();
             let mut files = wal.sync_directory(files, sync_target)?;
             files.inactive.push_back(file_to_checkpoint);
@@ -422,26 +439,85 @@ where
         Ok(files)
     }
 
-    /// Opens the log to read previously written data.
+    /// Opens the chunk stored at `position` for reading.
+    ///
+    /// The returned [`ChunkReader`] holds a read lease on the segment that
+    /// contains the position. While the reader is alive, the background
+    /// checkpointer cannot rename, revert, or reuse that segment: any
+    /// successful read is therefore guaranteed to return the bytes of the
+    /// chunk the position originally referred to, and a valid CRC confirms
+    /// those bytes were not torn or altered. When the reader is dropped, the
+    /// lease is released and a checkpoint waiting for readers can proceed.
+    ///
+    /// If the segment has already been checkpointed and reclaimed (or the
+    /// position never belonged to this log), an [`io::Error`] with
+    /// [`ErrorKind::NotFound`] is returned instead of reading unrelated data
+    /// from a recycled segment.
     ///
     /// # Errors
     ///
     /// May error if:
     ///
     /// - The file cannot be read.
-    /// - The position refers to data that has been checkpointed.
+    /// - The position does not point at a chunk record.
+    /// - The position refers to data that has been checkpointed and is no
+    ///   longer available.
     pub fn read_at(&self, position: LogPosition) -> io::Result<ChunkReader<'_, M>> {
-        // Before opening the file to read, we need to check that this position
-        // has been written to disk fully.
-        let files = self.data.files.lock();
-        let log_file = files
-            .all
-            .get(&position.file_id)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "invalid log position"))?
-            .clone();
-        drop(files);
+        // Resolve the segment and acquire a read lease while holding the files
+        // lock. This makes the lookup + admission atomic with respect to
+        // [`Files::activate_new_file`], which remaps a recycled segment's id
+        // and resets its lease gate under the same lock. It also closes the
+        // window where a reader could open the file but not yet be counted by
+        // the checkpointer.
+        let segment = {
+            let files = self.data.files.lock();
+            let segment = files
+                .all
+                .get(&position.file_id)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        ErrorKind::NotFound,
+                        format!(
+                            "invalid log position: segment wal-{} is not known to this log",
+                            position.file_id
+                        ),
+                    )
+                })?
+                .clone();
+            if !segment.acquire_reader() {
+                return Err(io::Error::new(
+                    ErrorKind::NotFound,
+                    format!(
+                        "log position refers to segment wal-{}, which has been checkpointed and \
+                         reclaimed; the original entry is no longer available",
+                        position.file_id
+                    ),
+                ));
+            }
+            segment
+        };
 
-        log_file.synchronize(position.offset)?;
+        // The lease is now held by `segment`. If opening the reader fails,
+        // release it; on success the lease moves into the `ChunkReader` and is
+        // released from its `Drop` implementation.
+        match self.open_chunk_reader(position, segment.clone()) {
+            Ok(reader) => Ok(reader),
+            Err(error) => {
+                segment.release_reader();
+                Err(error)
+            }
+        }
+    }
+
+    fn open_chunk_reader(
+        &self,
+        position: LogPosition,
+        segment: LogFile<M::File>,
+    ) -> io::Result<ChunkReader<'_, M>> {
+        // Before opening the file to read, ensure that this position has been
+        // flushed and synchronized to disk fully. Holding the segment lease
+        // guarantees the segment cannot be reclaimed during this call.
+        segment.synchronize(position.offset)?;
 
         let mut file = self.data.config.file_manager.open(
             &PathId::from(
@@ -456,22 +532,28 @@ where
         let mut reader = BufReader::new(file);
         let mut header_bytes = [0; 5];
         reader.read_exact(&mut header_bytes)?;
+        if header_bytes[0] != CHUNK {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "log position does not point at a chunk record",
+            ));
+        }
         let length = u32::from_le_bytes(header_bytes[1..5].try_into().expect("u32 is 4 bytes"));
-
-        let mut readers = self.data.readers.lock();
-        let file_readers = readers.entry(position.file_id).or_default();
-        *file_readers += 1;
-        drop(readers);
 
         Ok(ChunkReader {
             wal: self,
-            file_id: position.file_id,
+            segment,
             reader,
             stored_crc32: None,
             length,
             bytes_remaining: length,
             read_crc32: 0,
         })
+    }
+
+    /// Releases a segment read lease held by a [`ChunkReader`].
+    pub(crate) fn release_segment_reader(&self, segment: &LogFile<M::File>) {
+        segment.release_reader();
     }
 
     /// Waits for all other instances of [`WriteAheadLog`] to be dropped and for
@@ -530,6 +612,11 @@ where
         let file = if let Some(file) = self.inactive.pop_front() {
             let old_id = file.lock().id();
             file.rename(next_id, &file_name)?;
+            // This physical segment is starting a new generation under
+            // `next_id`. The checkpoint thread drained all read leases before
+            // enqueueing it as inactive, so reopen the lease gate for readers
+            // of the new segment id.
+            file.reset_readers_for_new_generation();
             let all_entry = self.all.remove(&old_id).expect("missing all entry");
             self.all.insert(next_id, all_entry);
             file
@@ -577,13 +664,20 @@ enum WriteResult {
 ///
 /// This reader will stop returning bytes after reading all bytes previously
 /// written.
+///
+/// The reader holds a lease on the segment containing the chunk. The segment
+/// cannot be checkpointed and recycled while this reader (or any other reader
+/// of the same segment generation) is alive; the lease is released when the
+/// reader is dropped.
 #[derive(Debug)]
 pub struct ChunkReader<'a, M>
 where
     M: FileManager,
 {
     wal: &'a WriteAheadLog<M>,
-    file_id: u64,
+    /// Handle to the segment generation this chunk belongs to. This keeps the
+    /// segment's reader lease alive for the lifetime of the reader.
+    segment: LogFile<M::File>,
     reader: BufReader<M::File>,
     bytes_remaining: u32,
     length: u32,
@@ -657,13 +751,9 @@ where
     M: FileManager,
 {
     fn drop(&mut self) {
-        let mut readers = self.wal.data.readers.lock();
-        let file_readers = readers
-            .get_mut(&self.file_id)
-            .expect("reader entry not present");
-        *file_readers -= 1;
-        drop(readers);
-        self.wal.data.readers_sync.notify_one();
+        // Release the segment lease so the checkpoint thread's drain wait can
+        // finish and the segment can be renamed, reverted, and reused.
+        self.wal.release_segment_reader(&self.segment);
     }
 }
 
